@@ -21,6 +21,7 @@
 import { randomUUID } from "node:crypto";
 import { PI_BRIDGE_SERVER_RE } from "../bridge-catalog.js";
 import type { UsageEstimate } from "../config.js";
+import type { LogLevel } from "../daily-log.js";
 import {
 	AcpAuthError,
 	AcpConnection,
@@ -83,7 +84,7 @@ export interface AcpDriverOptions {
 	 *  "auto" answers the first allow option synchronously, "deny" consults
 	 *  the human handler or fail-closes. Default deny. */
 	permissionPolicy?: () => "auto" | "deny";
-	log?: (msg: string, data?: unknown) => void;
+	log?: (msg: string, data?: unknown, level?: LogLevel) => void;
 }
 
 interface ActiveTurn {
@@ -664,12 +665,16 @@ export class AcpDriver implements TurnDriver {
 		const turnActive = Boolean(
 			turn && !turn.closed && !turn.aborted && !steeredActive && !turn.sawResult,
 		);
-		this.#log("connection-exited", {
-			expected: !turnActive,
-			code: info.code,
-			signal: info.signal,
-			tail: info.stderrTail.slice(-200),
-		});
+		this.#log(
+			"connection-exited",
+			{
+				expected: !turnActive,
+				code: info.code,
+				signal: info.signal,
+				tail: info.stderrTail.slice(-200),
+			},
+			turnActive ? "error" : "debug",
+		);
 		if (!turn || turn.closed) return;
 		if (turn.aborted || turn.sawResult) {
 			this.#settle(turn, {
@@ -736,7 +741,7 @@ export class AcpDriver implements TurnDriver {
 				this.#state = "dead";
 				this.#conn = undefined;
 				conn.kill();
-				this.#log("start-failed", { message: describe(err) });
+				this.#log("start-failed", { message: describe(err) }, "error");
 				throw err;
 			});
 	}
@@ -937,10 +942,20 @@ export class AcpDriver implements TurnDriver {
 		turn.overallTimer = setTimeout(() => {
 			if (turn.closed) return;
 			turn.abortedBy = "timer";
-			this.#log("timeout", { sessionId: turn.sessionId });
+			const timeoutMs = this.#overallBudgetMs(turn);
+			this.#log(
+				"timeout",
+				{
+					sessionId: turn.sessionId,
+					timeoutMs,
+					activeTools: turn.toolCalls.size,
+					parks: turn.parks,
+				},
+				"error",
+			);
 			this.#conn?.abortAll("turn deadline");
 			this.#conn?.kill();
-			this.#failTurn(turn, `ACP turn exceeded the ${(this.#overallBudgetMs(turn) / 60_000) | 0}m deadline`);
+			this.#failTurn(turn, `ACP turn exceeded the ${(timeoutMs / 60_000) | 0}m deadline`);
 		}, ms);
 	}
 
@@ -1001,11 +1016,16 @@ export class AcpDriver implements TurnDriver {
 		if (idleMs <= 0) return;
 		turn.idleTimer = setTimeout(() => {
 			if (turn.closed) return;
-			this.#log("stall", {
-				sessionId: turn.sessionId,
-				activeTools: turn.toolCalls.size,
-				parks: turn.parks,
-			});
+			this.#log(
+				"stall",
+				{
+					sessionId: turn.sessionId,
+					idleMs,
+					activeTools: turn.toolCalls.size,
+					parks: turn.parks,
+				},
+				"error",
+			);
 			this.#conn?.abortAll("idle stall");
 			this.#conn?.kill();
 			this.#failTurn(turn, `ACP stalled for ${(idleMs / 60_000) | 0}m with no output`);
@@ -1156,11 +1176,11 @@ export class AcpDriver implements TurnDriver {
 		};
 	}
 
-	#log(msg: string, data?: unknown): void {
+	#log(msg: string, data?: unknown, level?: LogLevel): void {
 		const line = `${new Date().toISOString().slice(11, 19)} ${msg}${data !== undefined ? ` ${JSON.stringify(data)}` : ""}`;
 		this.#lifecycle.push(line);
 		if (this.#lifecycle.length > LIFECYCLE_LIMIT) this.#lifecycle.shift();
-		this.#opts.log?.(msg, data);
+		this.#opts.log?.(msg, data, level);
 	}
 
 	// --- TurnDriver surface ----------------------------------------------------

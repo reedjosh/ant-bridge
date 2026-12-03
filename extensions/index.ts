@@ -53,7 +53,7 @@ import {
 	type BridgeToolInfo,
 } from "../src/bridge-catalog.js";
 import { loadConfig, logsDir, type BridgeTools } from "../src/config.js";
-import { createDailyLogger, type DailyLogger } from "../src/daily-log.js";
+import { createDailyLogger, type DailyLogger, type LogLevel } from "../src/daily-log.js";
 import { withDialogLock } from "../src/dialog-lock.js";
 import type { TurnOutcome } from "../src/driver-types.js";
 import { startMcpServer, TOKEN_HEADER, type McpServerHandle } from "../src/mcp-server.js";
@@ -147,7 +147,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 		if (logClosed) return;
 		rawFileLog(event, data, level);
-		if (level !== "warn") return;
+		const notifyError =
+			level === "error" &&
+			(event === "stall" ||
+				event.startsWith("stall:") ||
+				event === "timeout" ||
+				event.startsWith("timeout:"));
+		if (level !== "warn" && !notifyError) return;
 		if (
 			event.startsWith("abort:") ||
 			event === "connection-exited" ||
@@ -268,17 +274,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		"cancel-failed",
 		"unsupported-server-request",
 	]);
-	const acpLog = (msg: string, data?: unknown): void => {
+	const acpLog = (msg: string, data?: unknown, explicitLevel?: LogLevel): void => {
 		const expectedExit =
 			msg === "connection-exited" &&
 			(data as { expected?: boolean } | undefined)?.expected === true;
-		const level = expectedExit
-			? "debug"
-			: acpFailures.has(msg)
-				? "warn"
-				: msg === "turn-start"
-					? "info"
-					: "debug";
+		const level: LogLevel =
+			explicitLevel ??
+			(expectedExit
+				? "debug"
+				: acpFailures.has(msg)
+					? "warn"
+					: msg === "turn-start"
+						? "info"
+						: "debug");
 		fileLog.log(msg, data, level);
 	};
 

@@ -14,13 +14,12 @@
 //   - mcpServers entries: {name, type:"http", url, headers:[]} — headers is a
 //     LIST; a dead URL is accepted at session time (lazy connect)
 
-import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { frameCarriesUsage, mapUpdate } from "./events.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession } from "./jsonrpc.js";
-import { removeStagedAcpHome, stageAcpHome, type StageAcpHomeOptions } from "./home.js";
+import { stageAcpHome, type StageAcpHomeOptions } from "./home.js";
 
 export interface AcpMcpServer {
 	name: string;
@@ -578,13 +577,10 @@ export class AcpConnection {
 	}
 
 	#releaseHome(): void {
-		// Remove per-session staged dirs on teardown; persistent acp-home survives so
-		// artifact/transcript file:// links stay valid.
-		const staged = this.#stagedHome;
+		// Staged homes (persistent acp-home and per-process/slot acp-home-<pid>*) survive
+		// connection teardown so artifact/transcript file:// and .system_generated/ paths
+		// stay valid across agy acp respawns; process exit and dead-PID sweeps clean them up.
 		this.#stagedHome = undefined;
-		if (staged && path.basename(staged).startsWith("acp-home-")) {
-			removeStagedAcpHome(staged);
-		}
 	}
 }
 

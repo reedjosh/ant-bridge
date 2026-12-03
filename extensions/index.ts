@@ -15,9 +15,11 @@ import {
 import type { AcpPermissionRequest } from "../src/acp/connection.js";
 import { AcpDriver } from "../src/acp/driver.js";
 import {
+	acpSessionHomeDir,
 	buildPiOnlyAgentMarkdown,
 	PI_ONLY_AGENT_NAME,
 	removeChildMcpDirsByPrefix,
+	removeStagedAcpHome,
 	sweepStaleAcpHomes,
 	type StageAcpHomeOptions,
 	type StagedMcpServerEntry,
@@ -226,6 +228,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		}
 		return map;
 	};
+	const sessionHomeSlot = (serverPrefix: string): string | undefined => {
+		const match = /^pi-bridge-s\d+-([ci]\d+)$/.exec(serverPrefix);
+		return match?.[1];
+	};
 	const resolveIsolateHome = (
 		handle: McpServerHandle | null,
 		tools: BridgeToolInfo[],
@@ -235,8 +241,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		if (cfg.toolMode !== "pi-only" || cfg.bridgeTools === "none" || !handle) {
 			return true;
 		}
+		const slot = sessionHomeSlot(serverPrefix);
 		return {
 			perSession: true,
+			...(slot ? { sessionSlot: slot } : {}),
 			extraMcpServers: buildStagedMcpMap(handle, tools, serverPrefix),
 			agentDefinition: {
 				name: PI_ONLY_AGENT_NAME,
@@ -1052,6 +1060,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			disposed = true;
 			childRuntimes.delete(key);
 			await closeProcesses(reason);
+			const slot = sessionHomeSlot(serverPrefix);
+			if (slot) removeStagedAcpHome(acpSessionHomeDir(undefined, slot));
 		};
 
 		const armIdleClose = (): void => {

@@ -115,6 +115,25 @@ export function acpHomeStagingDir(baseDir: string = bridgeStateDir()): string {
 	return path.join(baseDir, "acp-homes");
 }
 
+function normalizeSessionSlot(slot?: string): string | undefined {
+	if (!slot) return undefined;
+	const normalized = slot
+		.trim()
+		.replace(/[^a-zA-Z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+export function acpSessionHomeDir(
+	baseDir: string = bridgeStateDir(),
+	slot?: string,
+	pid: number = process.pid,
+): string {
+	const safeSlot = normalizeSessionSlot(slot);
+	const dirName = safeSlot ? `acp-home-${pid}-${safeSlot}` : `acp-home-${pid}`;
+	return path.join(acpHomeStagingDir(baseDir), dirName);
+}
+
 export const PI_ONLY_AGENT_NAME = "pi-bridge";
 
 /** Build the custom agent definition used in `pi-only` tool mode (`tools: [read_file]`,
@@ -152,16 +171,41 @@ export interface StageAcpHomeOptions {
 	geminiHome?: string;
 	parentDir?: string;
 	stagingDir?: string;
-	/** Stage under `<baseDir>/acp-homes/acp-home-<pid>-<seq>/` so concurrent sessions do not
-	 *  collide on `config/mcp_config.json` or `config/agents/`. */
+	/** Stage under `<baseDir>/acp-homes/acp-home-<pid>/` (or `acp-home-<pid>-<slot>/` when
+	 *  `sessionSlot` is set) so concurrent sessions/drivers do not collide on
+	 *  `config/mcp_config.json` or `config/agents/`, while keeping the path stable across
+	 *  connection respawns. */
 	perSession?: boolean;
+	/** Optional per-driver slot suffix (e.g. `c1` for an in-process child runtime) to isolate
+	 *  concurrent drivers inside the same Pi process while keeping each driver's path stable. */
+	sessionSlot?: string;
 	/** Additional MCP server entries to write into the staged `config/mcp_config.json`. */
 	extraMcpServers?: Record<string, StagedMcpServerEntry>;
 	/** Optional custom agent markdown file to write under `<staged>/config/agents/<name>.md`. */
 	agentDefinition?: { name: string; content: string };
 }
 
-let sessionHomeSeq = 0;
+const processStagedHomes = new Set<string>();
+let exitCleanupRegistered = false;
+
+function trackProcessStagedHome(staged: string): void {
+	processStagedHomes.add(path.resolve(staged));
+	if (exitCleanupRegistered) return;
+	exitCleanupRegistered = true;
+	process.once("exit", () => {
+		for (const dir of [...processStagedHomes]) {
+			removeStagedAcpHome(dir);
+			const parent = path.dirname(dir);
+			if (path.basename(parent) === "acp-homes") {
+				try {
+					fs.rmdirSync(parent);
+				} catch {
+					// Still holds other live acp-home-* entries or already removed.
+				}
+			}
+		}
+	});
+}
 
 /** Isolate `agy acp` from any stale `pi-bridge*` entries in ~/.gemini/config/mcp_config.json
  *  while linking ~/.gemini/antigravity-cli so OAuth credentials, brain conversations, and
@@ -191,10 +235,13 @@ export function stageAcpHome(opts: StageAcpHomeOptions = {}): string {
 
 	const baseDir = opts.parentDir ?? opts.stagingDir ?? bridgeStateDir();
 	const staged = opts.perSession
-		? path.join(acpHomeStagingDir(baseDir), `acp-home-${process.pid}-${++sessionHomeSeq}`)
+		? acpSessionHomeDir(baseDir, opts.sessionSlot)
 		: acpHomeDir(baseDir);
 	const stagedConfigDir = path.join(staged, "config");
 	fs.mkdirSync(staged, { recursive: true, mode: 0o700 });
+	if (opts.perSession) {
+		trackProcessStagedHome(staged);
+	}
 	fs.mkdirSync(stagedConfigDir, { recursive: true, mode: 0o700 });
 	if (process.platform !== "win32") {
 		fs.chmodSync(staged, 0o700);
@@ -231,14 +278,25 @@ export function stageAcpHome(opts: StageAcpHomeOptions = {}): string {
 	const keepConfigEntries = new Set<string>(["mcp_config.json"]);
 	if (opts.agentDefinition) {
 		const agentsDir = path.join(stagedConfigDir, "agents");
-		removeEntry(agentsDir);
+		try {
+			if (!fs.lstatSync(agentsDir).isDirectory()) {
+				removeEntry(agentsDir);
+			}
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
 		fs.mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
 		if (process.platform !== "win32") fs.chmodSync(agentsDir, 0o700);
+		const agentFile = `${opts.agentDefinition.name}.md`;
 		writeFileAtomic(
-			path.join(agentsDir, `${opts.agentDefinition.name}.md`),
+			path.join(agentsDir, agentFile),
 			opts.agentDefinition.content,
 			0o600,
 		);
+		for (const existing of fs.readdirSync(agentsDir)) {
+			if (existing === agentFile || /\.\d+\.\d+\.tmp$/.test(existing)) continue;
+			removeEntry(path.join(agentsDir, existing));
+		}
 		keepConfigEntries.add("agents");
 	}
 	if (fs.existsSync(globalConfigDir)) {
@@ -273,7 +331,7 @@ export function stageAcpHome(opts: StageAcpHomeOptions = {}): string {
 	return staged;
 }
 
-function sweepLegacyAcpHomesDir(homesDir: string, alive: (pid: number) => boolean): void {
+function sweepStagedAcpHomesDir(homesDir: string, alive: (pid: number) => boolean): void {
 	let entries: string[];
 	try {
 		entries = fs.readdirSync(homesDir);
@@ -282,7 +340,7 @@ function sweepLegacyAcpHomesDir(homesDir: string, alive: (pid: number) => boolea
 	}
 	for (const name of entries) {
 		if (name === "acp-home") continue;
-		const match = /^acp-home-(\d+)-/.exec(name);
+		const match = /^acp-home-(\d+)(?:-|$)/.exec(name);
 		if (!match) continue;
 		const pid = Number(match[1]);
 		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || alive(pid)) continue;
@@ -346,14 +404,14 @@ export function sweepStaleAcpHomes(
 	alive: (pid: number) => boolean = isPidAlive,
 ): void {
 	if (path.basename(stateDir) === "acp-homes") {
-		sweepLegacyAcpHomesDir(stateDir, alive);
+		sweepStagedAcpHomesDir(stateDir, alive);
 		return;
 	}
 
-	const legacyHomesDir = acpHomeStagingDir(stateDir);
-	sweepLegacyAcpHomesDir(legacyHomesDir, alive);
+	const homesDir = acpHomeStagingDir(stateDir);
+	sweepStagedAcpHomesDir(homesDir, alive);
 	try {
-		fs.rmdirSync(legacyHomesDir);
+		fs.rmdirSync(homesDir);
 	} catch {
 		// Missing or still holds live acp-home-* entries.
 	}
@@ -383,6 +441,7 @@ export function sweepStaleAcpHomes(
 export function removeStagedAcpHome(staged: string): void {
 	const name = path.basename(staged);
 	if (name !== "acp-home" && !name.startsWith("acp-home-")) return;
+	processStagedHomes.delete(path.resolve(staged));
 	try {
 		if (!fs.lstatSync(staged).isDirectory()) return;
 		fs.rmSync(staged, { recursive: true, force: true });

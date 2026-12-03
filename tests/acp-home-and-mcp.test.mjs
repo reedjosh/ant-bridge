@@ -255,7 +255,7 @@ test(
   }
 });
 
-test("sweepStaleAcpHomes cleans dead-PID acp-homes/* and agy-mcp-* while preserving live PIDs and acp-home", () => {
+test("sweepStaleAcpHomes cleans dead-PID acp-homes/* (new and legacy) and agy-mcp-* while preserving live PIDs and acp-home", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ant-bridge-sweep-"));
   try {
     const geminiHome = path.join(tmp, "gemini");
@@ -271,13 +271,29 @@ test("sweepStaleAcpHomes cleans dead-PID acp-homes/* and agy-mcp-* while preserv
     fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
     fs.writeFileSync(transcriptPath, '{"step_index":0}\n');
 
-    const legacyHomes = acpHomeStagingDir(stateDir);
-    const deadHome = path.join(legacyHomes, "acp-home-11111-dead");
-    const liveHome = path.join(legacyHomes, "acp-home-22222-live");
-    const selfHome = path.join(legacyHomes, `acp-home-${process.pid}-self`);
-    fs.mkdirSync(deadHome, { recursive: true });
-    fs.mkdirSync(liveHome, { recursive: true });
-    fs.mkdirSync(selfHome, { recursive: true });
+    const homesDir = acpHomeStagingDir(stateDir);
+    const deadPidHome = path.join(homesDir, "acp-home-11111");
+    const deadSlottedHome = path.join(homesDir, "acp-home-11111-c1");
+    const deadLegacyHome = path.join(homesDir, "acp-home-11111-dead");
+    const livePidHome = path.join(homesDir, "acp-home-22222");
+    const liveSlottedHome = path.join(homesDir, "acp-home-22222-c1");
+    const liveLegacyHome = path.join(homesDir, "acp-home-22222-live");
+    const selfPidHome = path.join(homesDir, `acp-home-${process.pid}`);
+    const selfLegacyHome = path.join(homesDir, `acp-home-${process.pid}-self`);
+    const malformedHome = path.join(homesDir, "acp-home-11111abc");
+    for (const dir of [
+      deadPidHome,
+      deadSlottedHome,
+      deadLegacyHome,
+      livePidHome,
+      liveSlottedHome,
+      liveLegacyHome,
+      selfPidHome,
+      selfLegacyHome,
+      malformedHome,
+    ]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
 
     const deadMcp = path.join(stateDir, "agy-mcp-11111");
     const liveMcp = path.join(stateDir, "agy-mcp-22222");
@@ -290,38 +306,53 @@ test("sweepStaleAcpHomes cleans dead-PID acp-homes/* and agy-mcp-* while preserv
 
     sweepStaleAcpHomes(stateDir, (pid) => pid === 22222);
 
-    assert.equal(fs.existsSync(deadHome), false);
+    assert.equal(fs.existsSync(deadPidHome), false);
+    assert.equal(fs.existsSync(deadSlottedHome), false);
+    assert.equal(fs.existsSync(deadLegacyHome), false);
     assert.equal(fs.existsSync(deadMcp), false);
-    assert.equal(fs.existsSync(liveHome), true);
-    assert.equal(fs.existsSync(selfHome), true);
+    assert.equal(fs.existsSync(livePidHome), true);
+    assert.equal(fs.existsSync(liveSlottedHome), true);
+    assert.equal(fs.existsSync(liveLegacyHome), true);
+    assert.equal(fs.existsSync(selfPidHome), true);
+    assert.equal(fs.existsSync(selfLegacyHome), true);
+    assert.equal(fs.existsSync(malformedHome), true);
     assert.equal(fs.existsSync(liveMcp), true);
     assert.equal(fs.existsSync(selfMcp), true);
     assert.equal(fs.existsSync(unrelatedDir), true);
-    assert.equal(fs.existsSync(legacyHomes), true);
+    assert.equal(fs.existsSync(homesDir), true);
     assert.equal(fs.existsSync(persistentHome), true);
 
-    // Once all legacy acp-homes entries are gone, sweep removes empty acp-homes too.
-    removeStagedAcpHome(selfHome);
+    // Once all acp-homes entries are gone, sweep removes empty acp-homes too.
+    removeStagedAcpHome(selfPidHome);
+    removeStagedAcpHome(selfLegacyHome);
+    fs.rmSync(malformedHome, { recursive: true, force: true });
     sweepStaleAcpHomes(stateDir, () => false);
 
-    assert.equal(fs.existsSync(liveHome), false);
+    assert.equal(fs.existsSync(livePidHome), false);
+    assert.equal(fs.existsSync(liveSlottedHome), false);
+    assert.equal(fs.existsSync(liveLegacyHome), false);
     assert.equal(fs.existsSync(liveMcp), false);
-    assert.equal(fs.existsSync(legacyHomes), false);
+    assert.equal(fs.existsSync(homesDir), false);
     assert.equal(fs.existsSync(selfMcp), true);
     assert.equal(fs.existsSync(unrelatedDir), true);
     assert.equal(fs.existsSync(persistentHome), true);
     assert.equal(fs.readFileSync(transcriptPath, "utf8"), '{"step_index":0}\n');
 
-    // Passing an acp-homes directory directly sweeps dead-PID entries inside it.
+    // Passing an acp-homes directory directly sweeps dead-PID entries of both formats inside it.
     const directHomes = path.join(tmp, "direct", "acp-homes");
-    const directDead = path.join(directHomes, "acp-home-44444-dead");
-    const directLive = path.join(directHomes, "acp-home-33333-live");
-    fs.mkdirSync(directDead, { recursive: true });
-    fs.mkdirSync(directLive, { recursive: true });
+    const directDeadPid = path.join(directHomes, "acp-home-44444");
+    const directDeadLegacy = path.join(directHomes, "acp-home-44445-dead");
+    const directLivePid = path.join(directHomes, "acp-home-33333");
+    const directLiveLegacy = path.join(directHomes, "acp-home-33333-live");
+    for (const dir of [directDeadPid, directDeadLegacy, directLivePid, directLiveLegacy]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
 
     sweepStaleAcpHomes(directHomes, (pid) => pid === 33333);
-    assert.equal(fs.existsSync(directDead), false);
-    assert.equal(fs.existsSync(directLive), true);
+    assert.equal(fs.existsSync(directDeadPid), false);
+    assert.equal(fs.existsSync(directDeadLegacy), false);
+    assert.equal(fs.existsSync(directLivePid), true);
+    assert.equal(fs.existsSync(directLiveLegacy), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

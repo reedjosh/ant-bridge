@@ -8,6 +8,7 @@ import { importBridgeModule } from "./helpers/pi-loader.mjs";
 
 const { AcpDriver } = await importBridgeModule("src/acp/driver.ts");
 const { mapUpdate } = await importBridgeModule("src/acp/events.ts");
+const { createDailyLogger } = await importBridgeModule("src/daily-log.ts");
 
 const RELAY_SCRIPT = `
 import net from "node:net";
@@ -162,6 +163,10 @@ async function createFakeAcpHarness() {
     });
   }
 
+  function dropActiveSocket() {
+    if (activeSocket && !activeSocket.destroyed) activeSocket.destroy();
+  }
+
   return {
     tmpDir,
     relayPath,
@@ -171,6 +176,7 @@ async function createFakeAcpHarness() {
     waitForFrame,
     sendUpdate,
     replyPrompt,
+    dropActiveSocket,
     async close() {
       for (const s of sockets) s.destroy();
       await new Promise((resolve) => server.close(() => resolve()));
@@ -503,6 +509,256 @@ test("extension formats stall warnings cleanly and suppresses duplicate turn-end
       .map((n) => fs.readFileSync(path.join(logDir, n), "utf8"))
       .join("\n");
     assert.match(logText, /"event":"turn-end"/);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = prevAgyBin;
+    if (prevFakePort === undefined) delete process.env.FAKE_ACP_PORT;
+    else process.env.FAKE_ACP_PORT = prevFakePort;
+    if (prevInactivity === undefined) delete process.env.AGY_INACTIVITY_TIMEOUT_MIN;
+    else process.env.AGY_INACTIVITY_TIMEOUT_MIN = prevInactivity;
+    if (prevDebug === undefined) delete process.env.AGY_DEBUG;
+    else process.env.AGY_DEBUG = prevDebug;
+    await h.close();
+  }
+});
+
+test("driver logs stall, timeout, and unexpected connection-exited at error level so default daily logger persists them", async () => {
+  const h = await createFakeAcpHarness();
+  const logDir = path.join(h.tmpDir, "daily-logs");
+  const logger = createDailyLogger({ dir: logDir, debug: false });
+  const recorded = [];
+  const driver = new AcpDriver({
+    bin: process.execPath,
+    binArgs: [h.relayPath, "acp"],
+    extraEnv: { FAKE_ACP_PORT: String(h.port) },
+    log: (msg, data, level) => {
+      recorded.push({ msg, data, level });
+      logger.log(msg, data, level);
+    },
+  });
+
+  try {
+    // 1. Inactivity stall -> error level with idleMs, sessionId, activeTools, parks.
+    const handle1 = await driver.run({
+      cwd: h.tmpDir,
+      model: "gemini-4-carbon",
+      effort: "high",
+      mode: "accept-edits",
+      skipPermissions: true,
+      timeoutMin: 0,
+      inactivityMin: 60 / 60_000,
+      prompt: "Hang silently",
+    });
+    const prompt1 = await h.waitForFrame((f) => f.method === "session/prompt");
+    const sid1 = prompt1.params.sessionId;
+    const out1 = await handle1.outcome;
+    assert.equal(out1.status, "ERROR");
+    assert.match(out1.error ?? "", /ACP stalled for \d+m with no output/);
+
+    // 2. Overall deadline timeout -> error level with timeoutMs, sessionId, activeTools, parks.
+    const idx2 = h.received.length;
+    const handle2 = await driver.run({
+      cwd: h.tmpDir,
+      model: "gemini-4-carbon",
+      effort: "high",
+      mode: "accept-edits",
+      skipPermissions: true,
+      timeoutMin: 60 / 60_000,
+      inactivityMin: 0,
+      prompt: "Exceed turn deadline",
+    });
+    const prompt2 = await h.waitForFrame((f) => f.method === "session/prompt", idx2);
+    const sid2 = prompt2.params.sessionId;
+    const out2 = await handle2.outcome;
+    assert.equal(out2.status, "ERROR");
+    assert.match(out2.error ?? "", /ACP turn exceeded the \d+m deadline/);
+
+    // 3. Unexpected mid-turn connection exit -> error level with expected: false.
+    const idx3 = h.received.length;
+    const handle3 = await driver.run({
+      cwd: h.tmpDir,
+      model: "gemini-4-carbon",
+      effort: "high",
+      mode: "accept-edits",
+      skipPermissions: true,
+      timeoutMin: 0,
+      inactivityMin: 0,
+      prompt: "Crash mid-turn",
+    });
+    await h.waitForFrame((f) => f.method === "session/prompt", idx3);
+    h.dropActiveSocket();
+    const out3 = await handle3.outcome;
+    assert.equal(out3.status, "ERROR");
+    assert.match(out3.error ?? "", /Antigravity session exited unexpectedly/);
+
+    const stallCall = recorded.find((e) => e.msg === "stall");
+    assert.equal(stallCall?.level, "error");
+    assert.deepEqual(stallCall?.data, {
+      sessionId: sid1,
+      idleMs: 60,
+      activeTools: 0,
+      parks: 0,
+    });
+
+    const timeoutCall = recorded.find((e) => e.msg === "timeout");
+    assert.equal(timeoutCall?.level, "error");
+    assert.deepEqual(timeoutCall?.data, {
+      sessionId: sid2,
+      timeoutMs: 60,
+      activeTools: 0,
+      parks: 0,
+    });
+
+    const crashCall = recorded.find(
+      (e) => e.msg === "connection-exited" && e.data?.expected === false,
+    );
+    assert.equal(crashCall?.level, "error");
+
+    await logger.flush();
+    const files = fs.readdirSync(logDir).filter((n) => n.endsWith(".ndjson"));
+    assert.equal(files.length, 1);
+    const records = fs
+      .readFileSync(path.join(logDir, files[0]), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+
+    assert.equal(
+      records.every((r) => r.level === "error"),
+      true,
+    );
+    const stallRec = records.find((r) => r.event === "stall");
+    assert.equal(stallRec?.level, "error");
+    assert.deepEqual(stallRec?.data, {
+      sessionId: sid1,
+      idleMs: 60,
+      activeTools: 0,
+      parks: 0,
+    });
+    const timeoutRec = records.find((r) => r.event === "timeout");
+    assert.equal(timeoutRec?.level, "error");
+    assert.deepEqual(timeoutRec?.data, {
+      sessionId: sid2,
+      timeoutMs: 60,
+      activeTools: 0,
+      parks: 0,
+    });
+    const crashRec = records.find((r) => r.event === "connection-exited");
+    assert.equal(crashRec?.level, "error");
+    assert.equal(crashRec?.data?.expected, false);
+    assert.equal(
+      records.some((r) => r.event === "turn-start" || r.event === "driver-created"),
+      false,
+    );
+  } finally {
+    await driver.close("shutdown");
+    await h.close();
+  }
+});
+
+test("extension preserves driver error log level on default installs without AGY_DEBUG", async () => {
+  const h = await createFakeAcpHarness();
+  const prevHome = process.env.HOME;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevAgyBin = process.env.AGY_BIN;
+  const prevFakePort = process.env.FAKE_ACP_PORT;
+  const prevInactivity = process.env.AGY_INACTIVITY_TIMEOUT_MIN;
+  const prevDebug = process.env.AGY_DEBUG;
+
+  const fakeHome = path.join(h.tmpDir, "fake-home");
+  const agentDir = path.join(h.tmpDir, "ext-default-log-dir");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  process.env.HOME = fakeHome;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.AGY_BIN = h.launcherPath;
+  process.env.FAKE_ACP_PORT = String(h.port);
+  process.env.AGY_INACTIVITY_TIMEOUT_MIN = "0";
+  delete process.env.AGY_DEBUG;
+
+  const handlers = new Map();
+  const providers = new Map();
+  const mockPi = {
+    registerProvider(id, spec) {
+      providers.set(id, spec);
+    },
+    registerCommand() {},
+    registerTool() {},
+    registerEntryRenderer() {},
+    registerMessageRenderer() {},
+    on(event, fn) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    getAllTools() {
+      return [];
+    },
+    getActiveTools() {
+      return [];
+    },
+    appendEntry() {},
+    sendMessage() {},
+    events: { emit() {}, on() {} },
+  };
+
+  try {
+    const mod = await importBridgeModule("extensions/index.ts");
+    await mod.default(mockPi);
+
+    for (const fn of handlers.get("session_start") ?? []) {
+      await fn(
+        { type: "session_start", reason: "startup" },
+        {
+          hasUI: true,
+          mode: "tui",
+          ui: {
+            notify() {},
+            setStatus() {},
+            theme: { fg: (_color, s) => s },
+          },
+          isProjectTrusted: () => false,
+          sessionManager: { getEntries: () => [], getBranch: () => [] },
+        },
+      );
+    }
+
+    const providerSpec = providers.get("antigravity");
+    const model = providerSpec.models[0];
+    const stream = providerSpec.streamSimple(
+      model,
+      { messages: [{ role: "user", content: "Drop connection mid-turn", timestamp: 1 }] },
+      { cwd: h.tmpDir, sessionId: "pi-default-log-check" },
+    );
+    await h.waitForFrame((f) => f.method === "session/prompt");
+    h.dropActiveSocket();
+
+    const msg = await stream.result();
+    assert.equal(msg.stopReason, "error");
+
+    for (const fn of handlers.get("session_shutdown") ?? []) {
+      await fn({}, { hasUI: false, ui: {} });
+    }
+
+    const logDir = path.join(agentDir, "antigravity-bridge", "logs");
+    const files = fs.readdirSync(logDir).filter((n) => n.endsWith(".ndjson"));
+    assert.equal(files.length, 1);
+    const records = fs
+      .readFileSync(path.join(logDir, files[0]), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+
+    const exitRec = records.find((r) => r.event === "connection-exited");
+    assert.equal(exitRec?.level, "error");
+    assert.equal(exitRec?.data?.expected, false);
+    assert.equal(
+      records.some((r) => r.event === "turn-start" || r.event === "extension-load"),
+      false,
+    );
   } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;

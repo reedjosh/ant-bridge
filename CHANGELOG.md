@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.2 - 2026-12-03
+
+- Log ACP inactivity stalls, turn timeouts, startup failures, and unexpected mid-turn server exits at `error` level so
+  they persist in daily logs on default non-debug installs (#14).
+- Keep per-process staged ACP home paths stable (`acp-homes/acp-home-<pid>`, with per-driver slots when needed) across
+  `agy acp` respawns so earlier `file://` and `.system_generated/` paths stay valid after reconnects, cleaning them up
+  on process exit and dead-PID sweeps (#15).
+- Modularize provider, `/agy` command, ACP runtime setup, and shared UI helpers (#13).
+
 ## 2.5.1 - 2026-11-27
 
 - Keep native `read_file` enabled in `pi-only` mode so real images and large `.system_generated/` MCP outputs that `agy`

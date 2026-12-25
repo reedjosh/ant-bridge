@@ -89,6 +89,10 @@ function settingsRows(): string[] {
 			"inactivity cap:",
 			config.inactivityTimeoutMin === 0 ? "off" : `${config.inactivityTimeoutMin}m`,
 		),
+		row(
+			"idle recycle:",
+			config.idleRecycleMin === 0 ? "off" : `${config.idleRecycleMin}m`,
+		),
 	];
 }
 
@@ -882,7 +886,7 @@ const capSpec = (
 	id: string,
 	label: string,
 	description: string,
-	key: "turnTimeoutMin" | "inactivityTimeoutMin",
+	key: "turnTimeoutMin" | "inactivityTimeoutMin" | "idleRecycleMin",
 	values: string[],
 ): PickerSpec => ({
 	id,
@@ -935,6 +939,7 @@ const PICKER_SPECS: readonly PickerSpec[] = [
 	},
 	capSpec("turn-cap", "Turn time cap (min)", "Maximum minutes for one turn (0 disables).", "turnTimeoutMin", ["0", "5", "10", "15", "30", "60", "120", "360", "720", "1440"]),
 	capSpec("inactivity-cap", "Inactivity stall cap (min)", "Silence cap when no tool is running (0 disables).", "inactivityTimeoutMin", ["0", "5", "10", "15", "30", "60"]),
+	capSpec("idle-recycle", "Idle recycle (min)", "Stop idle agy acp after N min between turns (0 disables).", "idleRecycleMin", ["0", "5", "10", "15", "20", "30", "60"]),
 	boolSpec("digest", "Context digest", "Inject non-Antigravity Pi context delta each turn (defeats server cache).", "digest", ["off", "on"]),
 	boolSpec("system-prompt", "System prompt", "Prepend Pi's system prompt and AGENTS.md files on fresh conversations.", "systemPrompt", ["on", "off"]),
 ];

@@ -335,6 +335,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				resolveIsolateHome(opts.getHandle(), opts.getTools(), opts.getServerPrefix()),
 			agent: () => resolveCustomAgent(opts.getHandle()),
 			usageEstimate: () => loadConfig().acp.usageEstimate,
+			idleRecycleMs: () => loadConfig().idleRecycleMin * 60_000,
+			canIdleRecycle: () => backgroundWatchers.size === 0,
 			permissionPolicy: resolvePermissionPolicy,
 			onPermissionRequest: handlePermissionRequest,
 			log: acpLog,

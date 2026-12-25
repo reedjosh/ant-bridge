@@ -52,6 +52,8 @@ export interface AgyConfig {
 	turnTimeoutMin: number;
 	/** Silence cap in minutes before a turn fails as a stall (default 5; 0 disables). */
 	inactivityTimeoutMin: number;
+	/** Minutes between turns before stopping an idle `agy acp` process (default 20; 0 disables). */
+	idleRecycleMin: number;
 }
 
 const DEFAULTS: AgyConfig = {
@@ -67,6 +69,7 @@ const DEFAULTS: AgyConfig = {
 	systemPrompt: true,
 	turnTimeoutMin: 0,
 	inactivityTimeoutMin: 5,
+	idleRecycleMin: 20,
 };
 
 /** Hard ceiling for a configured turn cap: one day in minutes. */
@@ -184,6 +187,10 @@ export function loadConfig(filePath: string = configPath()): AgyConfig {
 		process.env.AGY_INACTIVITY_TIMEOUT_MIN ?? file.inactivityTimeoutMin,
 		DEFAULTS.inactivityTimeoutMin,
 	);
+	const idleRecycleMin = parseCapMinutes(
+		process.env.AGY_IDLE_RECYCLE_MIN ?? file.idleRecycleMin,
+		DEFAULTS.idleRecycleMin,
+	);
 
 	const fileAcp =
 		typeof file.acp === "object" && file.acp !== null ? (file.acp as Partial<AcpConfig>) : {};
@@ -206,6 +213,7 @@ export function loadConfig(filePath: string = configPath()): AgyConfig {
 		systemPrompt,
 		turnTimeoutMin,
 		inactivityTimeoutMin,
+		idleRecycleMin,
 	};
 }
 
@@ -266,6 +274,10 @@ export function saveConfig(
 		inactivityTimeoutMin: parseCapMinutes(
 			patch.inactivityTimeoutMin ?? file.inactivityTimeoutMin,
 			DEFAULTS.inactivityTimeoutMin,
+		),
+		idleRecycleMin: parseCapMinutes(
+			patch.idleRecycleMin ?? file.idleRecycleMin,
+			DEFAULTS.idleRecycleMin,
 		),
 	};
 	writeConfigJson(filePath, next);

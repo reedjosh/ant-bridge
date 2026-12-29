@@ -80,6 +80,12 @@ export interface AcpDriverOptions {
 	steerGraceMs?: number;
 	/** Safety-net timeout (ms) after session/cancel before tearing down the server (default 10000). */
 	cancelSafetyMs?: number;
+	/** Between-turn idle window (ms) before killing an idle `agy acp` process to free memory
+	 *  (0 or undefined disables). Next turn respawns and resumes via `session/load`. */
+	idleRecycleMs?: number | (() => number);
+	/** Optional predicate checked before idle-recycling the server (for example, deferring while
+	 *  native background tasks are active). Returning false re-arms the idle recycle timer. */
+	canIdleRecycle?: () => boolean;
 	/** Standing policy consulted when the turn is not skipPermissions:
 	 *  "auto" answers the first allow option synchronously, "deny" consults
 	 *  the human handler or fail-closes. Default deny. */
@@ -182,6 +188,7 @@ export class AcpDriver implements TurnDriver {
 	#serverVersion: string | undefined;
 	#lastSessionId: string | undefined;
 	#agentInfo: { name?: string; title?: string } | undefined;
+	#idleRecycleTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(opts: AcpDriverOptions) {
 		this.#opts = opts;
@@ -307,6 +314,7 @@ export class AcpDriver implements TurnDriver {
 		// next turn instead of rejecting forever. Regression 2026-09-07:
 		// /compact after a model switch failed with "ACP driver is shut down."
 		if (request.signal?.aborted) return Promise.reject(new Error("aborted before start"));
+		this.#clearIdleRecycleTimer();
 
 		const turn = this.#createTurn(request);
 		this.#active = turn;
@@ -655,6 +663,7 @@ export class AcpDriver implements TurnDriver {
 			return;
 		}
 		const turn = this.#active;
+		this.#clearIdleRecycleTimer();
 		this.#conn = undefined;
 		this.#state = "dead";
 		// Teardown exits (abort kill, shutdown, idle recycle) are deliberate:
@@ -1083,6 +1092,7 @@ export class AcpDriver implements TurnDriver {
 		this.#active = undefined;
 		this.#state = this.#conn?.alive ? "ready" : "dead";
 		if (outcome.conversationId) this.#lastSessionId = outcome.conversationId;
+		if (this.#conn?.alive) this.#armIdleRecycleTimer();
 		for (const wake of turn.wake) wake();
 		turn.wake = [];
 		if (outcome.aborted && turn.abortedBy === null) turn.abortedBy = "signal";
@@ -1183,10 +1193,49 @@ export class AcpDriver implements TurnDriver {
 		this.#opts.log?.(msg, data, level);
 	}
 
+	#idleRecycleBudgetMs(): number {
+		const opt = this.#opts.idleRecycleMs;
+		const ms = typeof opt === "function" ? opt() : opt;
+		return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
+	}
+
+	#clearIdleRecycleTimer(): void {
+		if (!this.#idleRecycleTimer) return;
+		clearTimeout(this.#idleRecycleTimer);
+		this.#idleRecycleTimer = undefined;
+	}
+
+	#armIdleRecycleTimer(): void {
+		this.#clearIdleRecycleTimer();
+		const ms = this.#idleRecycleBudgetMs();
+		if (ms <= 0 || this.#active || !this.#conn?.alive) return;
+		const timer = setTimeout(() => {
+			this.#idleRecycleTimer = undefined;
+			if (this.#active || !this.#conn?.alive) return;
+			if (this.#opts.canIdleRecycle && !this.#opts.canIdleRecycle()) {
+				this.#armIdleRecycleTimer();
+				return;
+			}
+			const conn = this.#conn;
+			this.#log("idle-recycle", {
+				pid: conn.pid ?? null,
+				sessionId: this.#lastSessionId ?? null,
+				idleMs: ms,
+			});
+			this.#conn = undefined;
+			this.#state = "idle";
+			conn.abortAll("idle recycle");
+			conn.kill();
+		}, ms);
+		timer.unref?.();
+		this.#idleRecycleTimer = timer;
+	}
+
 	// --- TurnDriver surface ----------------------------------------------------
 
 	async close(reason: "recycle" | "shutdown", cause?: string): Promise<void> {
 		this.#log(`close:${reason}${cause ? `:${cause}` : ""}`);
+		this.#clearIdleRecycleTimer();
 		const turn = this.#active;
 		if (turn && !turn.closed) {
 			this.#settle(turn, {
